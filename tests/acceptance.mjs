@@ -1,6 +1,6 @@
 
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { cli } from './support.mjs';
@@ -57,6 +57,99 @@ function observe(directory, choice) {
     return attempt;
 }
 
+// 外发证物验收：两组同阶段不同结果字节 + 写出后陷阱，离线验签/对照/回库/重放。
+async function externalAcceptance(directory) {
+    const extDir = join(directory, 'ext');
+    const pkgDir = join(extDir, 'packages');
+    await mkdir(pkgDir, { recursive: true });
+    const credentialPath = join(extDir, 'credential.json');
+    const keyPath = join(extDir, 'sender-key.pem');
+    const alphaCasePath = join(extDir, 'alpha.json');
+    const betaCasePath = join(extDir, 'beta.json');
+    await writeFile(alphaCasePath, JSON.stringify({
+        schema: 1, name: 'accept-alpha',
+        pixels: [7, 11, 5, 9, 10, 22, 6, 3], limit: 8160, slot: 11,
+    }) + '\n');
+    await writeFile(betaCasePath, JSON.stringify({
+        schema: 1, name: 'accept-beta',
+        pixels: [1, 2, 3, 4, 5], limit: 8160, slot: 42,
+    }) + '\n');
+
+    const init = must('credential-init', '--credential', credentialPath,
+        '--key', keyPath, '--sender-id', 'accept-ext');
+    assert.equal(init.registeredComponents, 8);
+
+    const alpha = must('run', '--store', directory, '--artifact', 'reference', '--case', alphaCasePath);
+    const beta = must('run', '--store', directory, '--artifact', 'reference', '--case', betaCasePath);
+    const trap = must('run', '--store', directory, '--artifact', 'early', '--case', 'fixtures/bright.json');
+    assert.equal(alpha.status, 'published');
+    assert.equal(beta.status, 'published');
+    assert.deepEqual(alpha.order, beta.order);
+    assert.equal(alpha.sha256, beta.sha256);
+    assert.notDeepEqual(alpha.afterPublication, beta.afterPublication);
+    assert.equal(trap.status, 'unsafe-publication');
+
+    const alphaPkg = join(pkgDir, 'alpha.ext.json');
+    const betaPkg = join(pkgDir, 'beta.ext.json');
+    const trapPkg = join(pkgDir, 'trap.ext.json');
+    const exported = {};
+    for (const [key, id, out, relation] of [
+        ['alpha', alpha.id, alphaPkg, 'write-completed'],
+        ['beta', beta.id, betaPkg, 'write-completed'],
+        ['trap', trap.id, trapPkg, 'write-before-anomaly'],
+    ]) {
+        const result = must('export', '--store', directory, id, '--out', out,
+            '--key', keyPath, '--credential', credentialPath);
+        assert.ok(result.bytes <= 16 * 1024, key + ' 外发件超过 16 KiB');
+        assert.equal(result.relation, relation);
+        exported[key] = result;
+        const verified = must('ext-verify', '--credential', credentialPath, out);
+        assert.equal(verified.verified, true);
+        assert.equal(verified.componentRegistered, true);
+    }
+
+    const pair = must('ext-compare', '--credential', credentialPath, alphaPkg, betaPkg);
+    assert.equal(pair.verdict, 'identical-disclosed-trajectory');
+    assert.equal(pair.timeline.sitesMatch, true);
+    assert.equal(pair.resultValues.canConfirmResultEquality, false);
+
+    const orderPair = must('ext-compare', '--credential', credentialPath, alphaPkg, trapPkg);
+    assert.equal(orderPair.component.sameHash, false);
+    assert.equal(orderPair.ordering.left.writeBeforeAnomaly, false);
+    assert.equal(orderPair.ordering.right.writeBeforeAnomaly, true);
+
+    const lookup = must('ext-lookup', '--store', directory, alphaPkg,
+        '--credential', credentialPath);
+    assert.equal(lookup.ledgerRow.evidenceId, alpha.id);
+    assert.equal(lookup.packageHashMatches, true);
+    assert.equal(lookup.signature.valid, true);
+
+    const replay = must('replay', '--store', directory, trap.id);
+    assert.equal(replay.exact, true);
+    assert.equal(replay.rerun.status, 'unsafe-publication');
+
+    const tamperedPath = join(extDir, 'tampered.ext.json');
+    const tampered = JSON.parse(await readFile(alphaPkg, 'utf8'));
+    const signature = Buffer.from(tampered.signature.value, 'base64');
+    signature[0] ^= 0x01;
+    tampered.signature.value = signature.toString('base64');
+    await writeFile(tamperedPath, JSON.stringify(tampered));
+    const rejected = cli('ext-verify', '--credential', credentialPath, tamperedPath);
+    assert.equal(rejected.status, 1);
+    assert.equal(rejected.error.error, 'ext-authenticity');
+
+    console.log('EXTERNAL ' + JSON.stringify({
+        packages: { alpha: exported.alpha.bytes, beta: exported.beta.bytes, trap: exported.trap.bytes },
+        pairVerdict: pair.verdict,
+        resultEqualityClaimable: pair.resultValues.canConfirmResultEquality,
+        orderVerdict: orderPair.verdict,
+        trapOrder: orderPair.ordering.right.relation,
+        lookupEvidence: lookup.ledgerRow.evidenceId.slice(0, 12),
+        trapReplayExact: replay.exact,
+        tamperRejected: rejected.error.error,
+    }));
+}
+
 const directory = await mkdtemp(join(tmpdir(), 'specimen-accept-'));
 try {
     const selection = process.argv[2];
@@ -78,6 +171,8 @@ try {
             reference: result.status, alternative: analog.status,
             threshold: result.boundaries.map(({ firstPublished }) => firstPublished),
             unprovenLimits: analog.uncertain }));
+    } else if (selection === 'ext') {
+        await externalAcceptance(directory);
     } else if (selection !== undefined) {
         assert.ok(Object.hasOwn(matrix, selection), '未知验收工况');
         observe(directory, selection);
@@ -121,6 +216,7 @@ try {
         assert.equal(analog.status, 'failed-boundary-check');
         console.log('OBSERVED ' + JSON.stringify({ choice: 'boundary', reference: sweep.status,
             alternative: analog.status, threshold: [73], unprovenLimits: analog.uncertain }));
+        await externalAcceptance(directory);
     }
     assert.ok(process.resourceUsage().maxRSS < 128 * 1024, '验收驱动 RSS 超过 128 MiB');
 } finally {
